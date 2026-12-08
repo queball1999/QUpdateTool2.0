@@ -244,7 +244,10 @@ ui:
   confirm: false
   window_title: ""
   accent_color: ""
+  # Seconds the window stays open after a successful install; 0 keeps it open.
   auto_close_seconds: 3
+  # Whether the window's "Open <app> when the update finishes" box starts ticked.
+  reopen_app: true
 
 logging:
   # ERROR | WARNING | INFO | DEBUG - the same ladder the application uses.

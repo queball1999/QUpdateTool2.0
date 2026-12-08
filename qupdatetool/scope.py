@@ -39,6 +39,8 @@ def same_folder(left, right) -> bool:
     if not left or not right:
         return False
     try:
+        # Registry paths often end in "\", which POSIX Path keeps as part of the name.
+        left, right = str(left).rstrip("\\/") or str(left), str(right).rstrip("\\/") or str(right)
         return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
     except OSError:
         return False

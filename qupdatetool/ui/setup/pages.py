@@ -954,6 +954,7 @@ class UiLoggingPage(SectionPage):
         self.auto_close_seconds = QSpinBox()
         self.auto_close_seconds.setRange(0, 60)
         self.gui_default = ToggleSwitch("Show the update window by default")
+        self.reopen_app = ToggleSwitch("Tick 'Open the app when the update finishes' by default")
         self.log_level = QComboBox()
         self.log_level.addItems(LOG_LEVELS)
         self.log_file = QLineEdit()
@@ -984,6 +985,12 @@ class UiLoggingPage(SectionPage):
             "Most apps leave this off and pass --gui explicitly only when "
             "the user asks to check for updates.",
         ))
+        layout.addLayout(checkbox_field(
+            self.reopen_app,
+            "The update window has a box to reopen the app afterwards; this "
+            "sets whether it starts ticked. It only appears when the app is "
+            "relaunched at all.",
+        ))
         layout.addLayout(field(
             "Log detail level",
             "How much detail gets written to the log file. \"INFO\" is a "
@@ -1004,6 +1011,7 @@ class UiLoggingPage(SectionPage):
         self.accent_color.setText(s.get("ui.accent_color", ""))
         self.auto_close_seconds.setValue(int(s.get("ui.auto_close_seconds", 3)))
         self.gui_default.setChecked(bool(s.get("ui.gui", False)))
+        self.reopen_app.setChecked(bool(s.get("ui.reopen_app", True)))
         self.log_level.setCurrentText(s.get("logging.level", "INFO"))
         self.log_file.setText(s.get("logging.file", ""))
 
@@ -1013,6 +1021,7 @@ class UiLoggingPage(SectionPage):
         s.set("ui.accent_color", self.accent_color.text().strip())
         s.set("ui.auto_close_seconds", self.auto_close_seconds.value())
         s.set("ui.gui", self.gui_default.isChecked())
+        s.set("ui.reopen_app", self.reopen_app.isChecked())
         s.set("logging.level", self.log_level.currentText())
         s.set("logging.file", self.log_file.text().strip())
         return True

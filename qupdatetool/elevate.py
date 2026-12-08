@@ -108,17 +108,18 @@ def require_writable_without_elevation(config, install_dir: str | os.PathLike | 
         )
 
 
-def relaunch_elevated(extra_args: tuple = (), log=None) -> int:
+def relaunch_elevated(extra_args: tuple = (), log=None, poll=None) -> int:
     """
     Re-run this updater with elevated privileges and wait for it to finish.
 
     Returns the exit code of the elevated instance. The current process should
     exit with that code immediately afterwards, so the update runs exactly
-    once rather than continuing unprivileged in parallel.
+    once rather than continuing unprivileged in parallel. `poll`, when given,
+    is called about every process.HANDOFF_POLL_SECONDS while waiting.
     """
     if sys.platform.startswith("win"):
-        return windows_relaunch_elevated(extra_args, log)
-    return posix_relaunch_elevated(extra_args, log)
+        return windows_relaunch_elevated(extra_args, log, poll)
+    return posix_relaunch_elevated(extra_args, log, poll)
 
 
 def current_command(extra_args: tuple = ()) -> tuple:
@@ -155,7 +156,7 @@ def quote_windows(arguments: list) -> str:
     return " ".join(parts)
 
 
-def windows_relaunch_elevated(extra_args: tuple = (), log=None) -> int:
+def windows_relaunch_elevated(extra_args: tuple = (), log=None, poll=None) -> int:
     """
     Raise a UAC prompt through ShellExecuteExW and wait for the child to exit.
 
@@ -219,7 +220,15 @@ def windows_relaunch_elevated(extra_args: tuple = (), log=None) -> int:
     if not info.hProcess:
         raise InstallError("Elevation did not return a process handle")
 
-    ctypes.windll.kernel32.WaitForSingleObject(info.hProcess, INFINITE)
+    if poll is None:
+        ctypes.windll.kernel32.WaitForSingleObject(info.hProcess, INFINITE)
+    else:
+        from .process import HANDOFF_POLL_SECONDS
+
+        WAIT_TIMEOUT = 0x00000102
+        step_ms = int(HANDOFF_POLL_SECONDS * 1000)
+        while ctypes.windll.kernel32.WaitForSingleObject(info.hProcess, step_ms) == WAIT_TIMEOUT:
+            poll()
 
     exit_code = ctypes.wintypes.DWORD()
     ctypes.windll.kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(exit_code))
@@ -228,7 +237,7 @@ def windows_relaunch_elevated(extra_args: tuple = (), log=None) -> int:
     return int(exit_code.value)
 
 
-def posix_relaunch_elevated(extra_args: tuple = (), log=None) -> int:
+def posix_relaunch_elevated(extra_args: tuple = (), log=None, poll=None) -> int:
     """
     Re-run the updater through pkexec or sudo.
 
@@ -260,15 +269,31 @@ def posix_relaunch_elevated(extra_args: tuple = (), log=None) -> int:
         log(f"Requesting elevated privileges through {Path(launcher[0]).name}")
 
     try:
-        result = subprocess.run(launcher + command, check=False)
+        child = subprocess.Popen(launcher + command)
     except OSError as exc:
         raise InstallError("Could not request elevation", str(exc)) from exc
 
+    returncode = wait_polling(child, poll)
+
     # pkexec reports 126 for a dismissed dialog and 127 for authorisation failure.
-    if result.returncode in (126, 127):
+    if returncode in (126, 127):
         raise InstallError(
             "Elevated privileges were declined",
             "The update needs elevation to write to the install directory",
         )
 
-    return result.returncode
+    return returncode
+
+
+def wait_polling(child, poll=None) -> int:
+    """Wait for `child` to exit, calling `poll` about every HANDOFF_POLL_SECONDS meanwhile."""
+    if poll is None:
+        return child.wait()
+
+    from .process import HANDOFF_POLL_SECONDS
+
+    while True:
+        try:
+            return child.wait(timeout=HANDOFF_POLL_SECONDS)
+        except subprocess.TimeoutExpired:
+            poll()
