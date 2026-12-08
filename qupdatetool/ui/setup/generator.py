@@ -128,6 +128,7 @@ ui:
   window_title: {y(g("ui.window_title"))}
   accent_color: {y(g("ui.accent_color"))}
   auto_close_seconds: {y(g("ui.auto_close_seconds"))}
+  reopen_app: {y(g("ui.reopen_app"))}
 
 logging:
   level: {y(g("logging.level"))}
@@ -206,6 +207,7 @@ ui:
   window_title: {y(g("ui.window_title"))}
   accent_color: {y(g("ui.accent_color"))}
   auto_close_seconds: {y(g("ui.auto_close_seconds"))}
+  reopen_app: {y(g("ui.reopen_app"))}
 {lock_section}
 """
 

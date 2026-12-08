@@ -111,10 +111,10 @@ def test_elevate_first_runs_elevated_without_relaunch_then_relaunches_as_user(tm
     monkeypatch.setattr(scope_module, "detect", lambda config, os_family="": "machine")
     monkeypatch.setattr(elevate, "needs_elevation", lambda *a, **k: True)
     monkeypatch.setattr(elevate, "relaunch_elevated",
-                        lambda extra_args=(), log=None: calls.setdefault("args", extra_args) and 0)
+                        lambda extra_args=(), log=None, poll=None: calls.setdefault("args", extra_args) and 0)
     monkeypatch.setattr("qupdatetool.process.find_processes", lambda **k: [])
     monkeypatch.setattr("qupdatetool.process.relaunch",
-                        lambda config, log=None: calls.setdefault("relaunched", True))
+                        lambda config, log=None, wait=True: calls.setdefault("relaunched", True))
 
     assert cli.elevate_first(config, Args()) == ExitCode.SUCCESS
     assert "--no-relaunch" in calls["args"]
@@ -125,10 +125,10 @@ def test_elevate_first_runs_elevated_without_relaunch_then_relaunches_as_user(tm
 def test_elevate_first_does_not_start_a_second_copy(tmp_path, monkeypatch):
     config = elevate_config(tmp_path)
     monkeypatch.setattr(elevate, "needs_elevation", lambda *a, **k: True)
-    monkeypatch.setattr(elevate, "relaunch_elevated", lambda extra_args=(), log=None: 0)
+    monkeypatch.setattr(elevate, "relaunch_elevated", lambda extra_args=(), log=None, poll=None: 0)
     monkeypatch.setattr("qupdatetool.process.find_processes", lambda **k: ["running"])
     monkeypatch.setattr("qupdatetool.process.relaunch",
-                        lambda config, log=None: pytest.fail("relaunched while running"))
+                        lambda config, log=None, wait=True: pytest.fail("relaunched while running"))
 
     assert cli.elevate_first(config, Args()) == ExitCode.SUCCESS
 
@@ -137,7 +137,7 @@ def test_declined_elevation_reports_install_failure(tmp_path, monkeypatch):
     config = elevate_config(tmp_path)
     monkeypatch.setattr(elevate, "needs_elevation", lambda *a, **k: True)
 
-    def declined(extra_args=(), log=None):
+    def declined(extra_args=(), log=None, poll=None):
         raise InstallError("Administrator privileges were declined")
 
     monkeypatch.setattr(elevate, "relaunch_elevated", declined)

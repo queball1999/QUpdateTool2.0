@@ -149,6 +149,7 @@ DEFAULTS = {
         "relaunch_command": [],         # defaults to app.executable
         "relaunch_args": [],
         "wait_before_relaunch": 2,
+        "relaunch_handoff": "",         # internal: set by --relaunch-handoff in the elevated copy
     },
     "notes": {
         "source": "auto",               # auto | notices | changelog | release | none
@@ -163,6 +164,7 @@ DEFAULTS = {
         "window_title": "",
         "accent_color": "",
         "auto_close_seconds": 3,
+        "reopen_app": True,             # the window's "Open <app> when the update finishes" box starts ticked
     },
     "logging": {
         "level": "INFO",

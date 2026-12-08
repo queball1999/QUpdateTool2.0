@@ -17,6 +17,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -220,6 +221,16 @@ class UpdaterWindow(QDialog):
         layout.addWidget(self.notes_card)
 
         buttons = QHBoxLayout()
+
+        # Read by the worker thread at the moment it would relaunch the app,
+        # so changing it any time before the install finishes counts.
+        self.reopen_box = QCheckBox(f"Open {app_name} when the update finishes")
+        self.reopen_box.setToolTip(f"Start {app_name} again once the new version is installed")
+        self.reopen_box.setChecked(bool(self.config.get("ui.reopen_app", True)))
+        self.reopen_box.toggled.connect(self.on_reopen_toggled)
+        self.reopen_box.setVisible(self.offers_reopen())
+        buttons.addWidget(self.reopen_box)
+
         buttons.addStretch(1)
 
         self.cancel_button = QPushButton("Cancel")
@@ -235,6 +246,21 @@ class UpdaterWindow(QDialog):
         buttons.addWidget(self.close_button)
 
         layout.addLayout(buttons)
+
+    def offers_reopen(self) -> bool:
+        """True when this run would reopen the app, so the choice is worth offering."""
+        from ..process import service_mode
+
+        if self.check_only or service_mode(self.config):
+            return False
+        return bool(
+            self.config.get("process.relaunch", True)
+            or self.config.get("process.relaunch_handoff", "")
+        )
+
+    def on_reopen_toggled(self, checked: bool) -> None:
+        """Remember the choice; the worker reads it when it would relaunch."""
+        self.config.set("ui.reopen_app", bool(checked))
 
     # --- worker signals ---
 
@@ -268,6 +294,7 @@ class UpdaterWindow(QDialog):
 
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
+        self.reopen_box.setEnabled(False)
         self.cancel_button.hide()
         self.close_button.show()
         self.close_button.setDefault(True)
@@ -300,16 +327,30 @@ class UpdaterWindow(QDialog):
                 self.status_label.setText(
                     self.status_label.text() + "\nA system restart is required."
                 )
-            elif payload.relaunched:
-                # Nothing left to look at once the app is back; close shortly.
-                delay = int(self.config.get("ui.auto_close_seconds", 3))
-                if delay > 0:
-                    QTimer.singleShot(delay * 1000, self.accept)
+            else:
+                self.start_auto_close()
+
+    def start_auto_close(self) -> None:
+        """
+        Close the window ui.auto_close_seconds after a successful install.
+
+        Nothing is left to decide by then, whether or not the app was
+        reopened. 0 leaves the window open until the user closes it.
+        """
+        delay = int(self.config.get("ui.auto_close_seconds", 3))
+        if delay <= 0:
+            return
+        unit = "second" if delay == 1 else "seconds"
+        self.status_label.setText(
+            self.status_label.text() + f"\nThis window closes in {delay} {unit}."
+        )
+        QTimer.singleShot(delay * 1000, self.accept)
 
     def on_failed(self, message: str, exit_code: int) -> None:
         """Show a failure and leave the window open so the user can read it."""
         self.finished_cleanly = False
         self.exit_code = exit_code
+        self.reopen_box.setEnabled(False)
 
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)

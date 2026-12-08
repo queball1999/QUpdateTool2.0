@@ -188,6 +188,9 @@ def build_parser() -> argparse.ArgumentParser:
                                help="Do not delete the artifact after installing")
     install_group.add_argument("--already-elevated", action="store_true",
                                help=argparse.SUPPRESS)
+    # Internal: the file the elevated copy writes its relaunch decision to, so
+    # the user-level copy that started it can reopen the app (see elevate_first).
+    install_group.add_argument("--relaunch-handoff", metavar="PATH", help=argparse.SUPPRESS)
 
     health_group = parser.add_argument_group("post-install health check")
     health_group.add_argument("--health-url", metavar="URL",
@@ -330,6 +333,10 @@ def collect_overrides(args, parser) -> dict:
 
     if args.no_relaunch:
         assign("process.relaunch", False)
+
+    # Always assigned, so only the command line can set it: a config.yaml must
+    # never pick the file an elevated copy writes to.
+    assign("process.relaunch_handoff", getattr(args, "relaunch_handoff", None) or "")
 
     if args.relaunch_command:
         assign("process.relaunch_command", [args.relaunch_command])
@@ -610,9 +617,12 @@ def elevate_first(config, args) -> int | None:
     or None to carry on in this process.
 
     The elevated instance never relaunches the application, because it would
-    start it as the administrator or root. This process, still running as
-    the user, relaunches it once the elevated one finishes - after a failed
-    install too, since the application was already stopped by then.
+    start it as the administrator or root. It writes its decision (the update
+    window's "Open <app>" box) to a handoff file instead, and this process,
+    still running as the user, relaunches the app as soon as that appears,
+    while the update window is still in the foreground and can pass focus
+    on. Without a decision it relaunches once the elevated one finishes -
+    after a failed install too, since the application was already stopped.
     """
     from . import elevate, platforms, process
     from . import scope as scope_module
@@ -640,26 +650,35 @@ def elevate_first(config, args) -> int | None:
 
     log = logging_utils.get_logger("elevate")
     log.info("The %s install needs elevated privileges", scope)
+
+    extra_args = ("--no-relaunch", "--install-scope", scope)
+    handoff = None
+    if config.get("process.relaunch", True) and not process.service_mode(config):
+        handoff = process.RelaunchHandoff(config, log=log.info)
+        extra_args += ("--relaunch-handoff", str(handoff.path))
+
     try:
         exit_code = elevate.relaunch_elevated(
-            extra_args=("--no-relaunch", "--install-scope", scope), log=log.info
+            extra_args=extra_args, log=log.info, poll=handoff.poll if handoff else None
         )
     except UpdaterError as exc:
         print(f"Update failed: {exc}", file=sys.stderr)
         return exc.exit_code
+    finally:
+        if handoff:
+            # A decision written just before the elevated copy exited.
+            handoff.poll()
+            handoff.close()
 
     log.info("Elevated updater exited with code %s", exit_code)
 
-    if exit_code in (ExitCode.SUCCESS, ExitCode.INSTALL) and config.get("process.relaunch", True):
-        still_running = process.find_processes(
-            names=tuple(config.get("app.process_names", []) or ()),
-            executable=config.get("app.executable", ""),
-        )
-        if not still_running:
-            try:
-                process.relaunch(config, log=log.info)
-            except UpdaterError as exc:
-                log.warning("Could not relaunch: %s", exc)
+    # No decision from the elevated copy (an older copy, or it stopped before
+    # reaching the relaunch): reopen the app here, after a failed install too,
+    # since the elevated copy may already have stopped it.
+    decided = handoff is not None and handoff.decision is not None
+    if (not decided and exit_code in (ExitCode.SUCCESS, ExitCode.INSTALL)
+            and config.get("process.relaunch", True)):
+        process.relaunch_if_stopped(config, log=log.info)
 
     return exit_code
 

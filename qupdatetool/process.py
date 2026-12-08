@@ -15,6 +15,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -25,6 +26,17 @@ try:
     import psutil
 except ImportError:  # pragma: no cover - psutil is a hard dependency
     psutil = None
+
+#: AllowSetForegroundWindow's "any process": lets the relaunched app take focus.
+ASFW_ANY = -1
+
+#: The relaunch handoff file is always named this, inside a folder starting
+#: with HANDOFF_PREFIX. The elevated copy refuses any other path.
+HANDOFF_NAME = "relaunch"
+HANDOFF_PREFIX = "qupdate-relaunch-"
+
+#: How often the user-level copy looks for the elevated copy's decision (seconds).
+HANDOFF_POLL_SECONDS = 0.25
 
 
 def find_processes(pid: int = 0, names: tuple = (), executable: str = "") -> list:
@@ -281,20 +293,39 @@ def stop_parent(config, log=None) -> list:
     return stopped
 
 
-def relaunch(config, log=None) -> bool:
+def relaunch(config, log=None, wait: bool = True) -> bool:
     """
     Start the parent application again after a successful update.
 
     The new process is fully detached so it does not die when the updater
     exits, and its working directory is set to the install directory so
     relative resource paths resolve the way they do on a normal launch.
+
+    In the elevated copy (process.relaunch_handoff set) nothing is started
+    here: the decision is written to the handoff file and the user-level copy
+    that started this one reopens the app as the user (see RelaunchHandoff).
+    Returns True when the app was, or is about to be, started. `wait=False`
+    skips process.wait_before_relaunch.
     """
+    reopen = bool(config.get("ui.reopen_app", True))
+    handoff = config.get("process.relaunch_handoff", "")
+    if handoff and not service_mode(config):
+        if reopen:
+            allow_foreground(log)
+        write_handoff(handoff, reopen, log)
+        return reopen
+
     if not config.get("process.relaunch", True):
         return False
 
     if service_mode(config):
         start_service(config, log=log)
         return True
+
+    if not reopen:
+        if log:
+            log("Not reopening the application: turned off in the update window")
+        return False
 
     command = list(config.get("process.relaunch_command", []) or [])
 
@@ -317,7 +348,7 @@ def relaunch(config, log=None) -> bool:
             log(f"Cannot relaunch: {target} does not exist")
         return False
 
-    delay = int(config.get("process.wait_before_relaunch", 2))
+    delay = int(config.get("process.wait_before_relaunch", 2)) if wait else 0
     if delay > 0:
         time.sleep(delay)
 
@@ -338,6 +369,7 @@ def relaunch(config, log=None) -> bool:
     else:
         kwargs["start_new_session"] = True
 
+    allow_foreground(log)
     try:
         if log:
             log(f"Relaunching {' '.join(command)}")
@@ -346,6 +378,139 @@ def relaunch(config, log=None) -> bool:
         raise ProcessError(f"Could not relaunch {command[0]}", str(exc)) from exc
 
     return True
+
+
+def relaunch_if_stopped(config, log=None, wait: bool = True) -> bool:
+    """
+    Relaunch the application unless a copy of it is already running.
+
+    Used by the user-level copy after an elevated install: the elevated copy
+    stopped the app, so it is normally gone, but starting a second instance
+    next to one the user already reopened would be worse than doing nothing.
+    """
+    try:
+        still_running = find_processes(
+            names=tuple(config.get("app.process_names", []) or ()),
+            executable=config.get("app.executable", ""),
+        )
+        if still_running:
+            if log:
+                log("Not relaunching: the application is already running")
+            return False
+        return relaunch(config, log=log, wait=wait)
+    except ProcessError as exc:
+        if log:
+            log(f"Could not relaunch: {exc}")
+        return False
+
+
+def allow_foreground(log=None) -> None:
+    """
+    Let the next app that opens a window take the foreground (Windows only).
+
+    Windows only gives focus to a new window when the process asking for it
+    was started by, or allowed by, the foreground process. After an elevated
+    install the app is started by the user-level copy, which has no window,
+    so the update window (the foreground process) allows it here first.
+    """
+    if not sys.platform.startswith("win"):
+        return
+    import ctypes
+
+    try:
+        allowed = ctypes.windll.user32.AllowSetForegroundWindow(ASFW_ANY)
+    except (AttributeError, OSError) as exc:
+        if log:
+            log(f"Could not allow the app to take focus: {exc}")
+        return
+    if not allowed and log:
+        log("The app may open behind other windows: this process is not in the foreground")
+
+
+def check_handoff_path(path) -> Path:
+    """
+    Return `path` as a Path if it is a relaunch handoff file, else raise.
+
+    The elevated copy writes to this path, so it only accepts the shape
+    RelaunchHandoff creates and never an arbitrary file.
+    """
+    target = Path(path)
+    if target.name != HANDOFF_NAME or not target.parent.name.startswith(HANDOFF_PREFIX):
+        raise ProcessError("Refusing to write the relaunch handoff", f"unexpected path {target}")
+    if not target.parent.is_dir() or target.parent.is_symlink():
+        raise ProcessError("Refusing to write the relaunch handoff", f"{target.parent} is not a folder")
+    return target
+
+
+def write_handoff(path, reopen: bool, log=None) -> None:
+    """
+    Write the elevated copy's relaunch decision ("1" reopen, "0" leave closed).
+
+    Written to a temporary name and renamed, so the user-level copy polling
+    for it never reads a half-written file. A failure is logged, not raised:
+    the update itself has already succeeded, and the user-level copy falls
+    back to relaunching after this process exits.
+    """
+    try:
+        target = check_handoff_path(path)
+        partial = target.with_name(f"{HANDOFF_NAME}.{os.getpid()}.tmp")
+        partial.write_text("1" if reopen else "0", encoding="ascii")
+        os.replace(partial, target)
+    except (OSError, ProcessError) as exc:
+        if log:
+            log(f"Could not hand the relaunch over: {exc}")
+        return
+    if log:
+        log("Handed the relaunch over to the user-level updater" if reopen
+            else "Not reopening the application: turned off in the update window")
+
+
+def read_handoff(path) -> bool | None:
+    """Return the decision in a handoff file, or None while it has not been written."""
+    try:
+        text = Path(path).read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if text not in ("0", "1"):
+        return None
+    return text == "1"
+
+
+class RelaunchHandoff:
+    """
+    The user-level side of a relaunch handed over by an elevated copy.
+
+    The elevated copy cannot start the app (it would run as administrator or
+    root), so it writes its decision to a file and this copy, still running
+    as the user, polls for it while it waits. Acting on the file at once,
+    rather than when the elevated copy exits, means the app starts while
+    the update window is still in the foreground and can take focus, and the
+    window can close on its own instead of waiting for the user.
+    """
+
+    def __init__(self, config, log=None):
+        self.config = config
+        self.log = log
+        self.folder = Path(tempfile.mkdtemp(prefix=HANDOFF_PREFIX))
+        self.path = self.folder / HANDOFF_NAME
+        #: None until the elevated copy writes its decision.
+        self.decision = None
+
+    def poll(self) -> None:
+        """Act on the decision once it appears; later calls do nothing."""
+        if self.decision is not None:
+            return
+        decision = read_handoff(self.path)
+        if decision is None:
+            return
+        self.decision = decision
+        if decision:
+            # The install has already finished, so wait_before_relaunch is not needed.
+            relaunch_if_stopped(self.config, log=self.log, wait=False)
+
+    def close(self) -> None:
+        """Delete the handoff folder."""
+        shutil.rmtree(self.folder, ignore_errors=True)
 
 
 def is_running(pid: int) -> bool:
